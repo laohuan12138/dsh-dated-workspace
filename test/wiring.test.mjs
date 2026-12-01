@@ -11,6 +11,11 @@ const checks = [
   ['warns once when llm is missing', /summaryBlocked/],
   ['traces every attempt', /summary:start/],
   ['summary budget reaches planSegments', /summaryChars: read\('summaryChars'/],
+  ['placeholder name is detected', /function isPlaceholder/],
+  ['adopted placeholder still gets summarized', /state\.adopted && !state\.placeholder/],
+  ['chosen name is remembered in the marker', /function rememberName/],
+  ['empty answer is retried with a wider budget', /SUMMARY_RETRY_TOKENS/],
+  ['non-names are refused', /const NON_NAMES/],
 ]
 let bad = 0
 for (const [name, re] of checks) {

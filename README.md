@@ -112,6 +112,9 @@ dsh plugin --profile desktop remove dsh-dated-workspace
 3. 改名只发生在**轮次之间**（`turn/end`）：Windows 上运行中的工具会占住目录，中途改名既会失败也会作废模型已经打印出去的路径。
 4. 所以刚开的新会话可能先叫 `2026-11-12-帮我看看登录`，几秒后变成 `2026-11-12-登录页闪退排查` —— 这是预期行为，不是 bug。
 5. 一条会话只浓缩一次：换个话题不会把文件夹改成别的主题，失败也不无限重试（最多 3 次）。
+6. **重启不丢名字**：文件夹名会写进 `.dsh-dated-workspace.json` 的 `summary` 字段。重启后认领回来的文件夹若已经是正式名字，就不再重复花 token；若还挂着 `日期-会话id尾段` 这种**占位名**（重启前刚建好、还没来得及总结），依然会补上总结——这正是 `2026-12-01-02c6577c` 那类名字的由来。
+7. **空回复自动重试一次**：推理模型偶尔把整个输出预算用在思考上、正文为空；插件会在同一轮内用更大的预算再问一次（512 → 2048 token），不必等到下一轮。
+8. **拒绝非名字**：模型回 `未提供` / `无法判断` / `无` / `null` 这类内容时不会写进文件夹名，直接退回标题截取。
 
 简称的清洗（两道）：模型输出先去掉 Markdown 前缀、引号、首尾标点、`文件夹名：` 这类前缀，再按字数收口（中文按字、英文优先整词，超长才硬切）；落盘前还会过一次文件系统非法字符替换。万一模型给了超长名字，最终一定不超过「浓缩字数」。
 
@@ -138,6 +141,8 @@ node test\names.test.mjs          # 简称清洗与模板拼装
 node test\plugin.test.mjs         # 建夹/改名/降级/只影响目标工作区（模拟 Host）
 node test\prepared-call.test.mjs  # 复刻 Host 的 prepared.stream 配置一致性契约
 node test\client-smoke.mjs        # 设置卡渲染（模拟 React）
+node test\restart.test.mjs        # 重启后认领文件夹仍能补上 AI 名字（占位名回归）
+node test\retry.test.mjs          # 空回复内联重试、拒绝「未提供」这类非名字
 node test\wiring.test.mjs         # 关键接线断言（schema 字段、默认值、提示词要求）
 ```
 
@@ -166,6 +171,9 @@ Get-Content "$env:TEMP\dsh-dated-workspace.log" -Tail 20
 | 日志里看到 | 说明 |
 |---|---|
 | 一条都没有 | 跑的是旧版代码（没有 `summaryMode`），或 `summaryMode: slice` |
+| `adopt ... placeholder:true` | 重启后认领到一个还没起名的文件夹，接着会补总结 |
+| `adopt ... placeholder:false` | 认领到的文件夹已经有正式名字，不再花 token |
+| `summary:answer` 但 `name` 为空 | 模型没给正文，或给的是「未提供」这类非名字，已退回截取 |
 | `当前 Host 没有可用的 llm 服务` | Host 没挂 `llm`，只能截取 |
 | `没有可用的默认模型` | provider/model 没配，或 `summaryProvider`/`summaryModel` 只填了一个 |
 | `summary:answer` 但 `name` 被截 | 模型给的名字量化后仍超长，检查「浓缩字数」 |

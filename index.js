@@ -31,7 +31,7 @@ const PLUGIN = 'dsh-dated-workspace'
 /** Diagnostics land here; nothing in the feature depends on the write. */
 const TRACE_PATH = join(os.tmpdir(), 'dsh-dated-workspace.log')
 const MARKER = '.dsh-dated-workspace.json'
-const MARKER_VERSION = 2
+const MARKER_VERSION = 3
 const MAX_SEGMENTS = 4
 const MAX_NAME_CHARS = 64
 const DEFAULT_TITLE_CHARS = 6
@@ -316,6 +316,31 @@ export function planSegments(template, now, session, options = {}) {
 const TRANSCRIPT_MAX_CHARS = 4000
 /** Output tokens a name needs; a reasoning model spends a few more. */
 const SUMMARY_MAX_TOKENS = 512
+/**
+ * A reasoning model can spend the whole first budget thinking and emit no text.
+ * One inline retry with room to think beats making the user wait a turn for the
+ * next attempt.
+ */
+const SUMMARY_RETRY_TOKENS = 2048
+/**
+ * Answers that are not names. Accepting one puts "未提供" on a folder, which is
+ * both wrong and impossible to explain to the person reading the folder list.
+ */
+const NON_NAMES = new Set([
+  '未命名',
+  '未提供',
+  '无法判断',
+  '无法确定',
+  '未知',
+  '无',
+  '空',
+  'none',
+  'null',
+  'n/a',
+  'na',
+  'unknown',
+  'undefined',
+])
 /** Model calls one session may spend on its folder name before it settles. */
 const MAX_SUMMARY_REQUESTS = 3
 
@@ -398,46 +423,57 @@ function requestUserMessage(text) {
  * effort the model offers (a name is not a reasoning problem) and a hard
  * deadline, so a slow or thinking model can never hold a session hostage.
  *
+ * A reasoning model that returned only thinking is retried once with a wider
+ * budget: the trace shows empty answers are common enough that waiting for the
+ * next turn would leave the placeholder name on screen for a whole turn.
+ *
  * @returns the raw model text, or '' when the model produced none.
  */
 async function requestSummaryName(llm, route, options) {
-  const callConfig = { provider: route.provider, model: route.model, maxTokens: SUMMARY_MAX_TOKENS }
-  const messages = [requestUserMessage(options.user)]
-  const streamOptions = {
-    ...callConfig,
-    messages,
-    system: options.system,
-    signal: options.signal,
-  }
-
-  /** Collect the visible text from one chunk stream. */
-  const drain = async (stream) => {
-    let delta = ''
-    let block = ''
-    for await (const chunk of stream) {
-      if (!chunk || typeof chunk !== 'object') continue
-      if (chunk.type === 'text-delta' && typeof chunk.text === 'string') delta += chunk.text
-      else if (chunk.type === 'block-end' && chunk.block?.type === 'text' && typeof chunk.block.text === 'string') {
-        block = chunk.block.text
-      } else if (chunk.type === 'finish' && chunk.reason?.kind === 'error') {
-        throw Object.assign(new Error(chunk.reason.failure?.message || '模型返回错误'), {
-          code: chunk.reason.failure?.code || 'SUMMARY_MODEL_ERROR',
-        })
-      }
+  /** One dispatch at a given output budget. */
+  const attempt = async (maxTokens, reasoningEffort) => {
+    const callConfig = { provider: route.provider, model: route.model, maxTokens }
+    const messages = [requestUserMessage(options.user)]
+    const streamOptions = {
+      ...callConfig,
+      messages,
+      system: options.system,
+      signal: options.signal,
     }
-    return delta.trim().length > 0 ? delta : block
+
+    /** Collect the visible text from one chunk stream. */
+    const drain = async (stream) => {
+      let delta = ''
+      let block = ''
+      for await (const chunk of stream) {
+        if (!chunk || typeof chunk !== 'object') continue
+        if (chunk.type === 'text-delta' && typeof chunk.text === 'string') delta += chunk.text
+        else if (chunk.type === 'block-end' && chunk.block?.type === 'text' && typeof chunk.block.text === 'string') {
+          block = chunk.block.text
+        } else if (chunk.type === 'finish' && chunk.reason?.kind === 'error') {
+          throw Object.assign(new Error(chunk.reason.failure?.message || '模型返回错误'), {
+            code: chunk.reason.failure?.code || 'SUMMARY_MODEL_ERROR',
+          })
+        }
+      }
+      return delta.trim().length > 0 ? delta : block
+    }
+
+    if (typeof llm.prepareCall === 'function') {
+      const prepared = await llm.prepareCall(callConfig, options.signal, (controls, model) => {
+        const efforts = model?.reasoning?.efforts
+        const cheapest = Array.isArray(efforts) && reasoningEffort !== false ? efforts[0] : undefined
+        return cheapest === undefined ? controls : { ...controls, reasoningEffort: cheapest.id }
+      })
+      return drain(prepared.stream({ ...prepared.config, ...streamOptions }))
+    }
+    if (typeof llm.stream === 'function') return drain(llm.stream(streamOptions))
+    throw Object.assign(new Error('当前 Host 没有可用的 llm 服务'), { code: 'SUMMARY_NO_LLM' })
   }
 
-  if (typeof llm.prepareCall === 'function') {
-    const prepared = await llm.prepareCall(callConfig, options.signal, (controls, model) => {
-      const efforts = model?.reasoning?.efforts
-      const cheapest = Array.isArray(efforts) ? efforts[0] : undefined
-      return cheapest === undefined ? controls : { ...controls, reasoningEffort: cheapest.id }
-    })
-    return drain(prepared.stream({ ...prepared.config, ...streamOptions }))
-  }
-  if (typeof llm.stream === 'function') return drain(llm.stream(streamOptions))
-  throw Object.assign(new Error('当前 Host 没有可用的 llm 服务'), { code: 'SUMMARY_NO_LLM' })
+  const first = await attempt(SUMMARY_MAX_TOKENS, true)
+  if (first.trim().length > 0) return first
+  return attempt(SUMMARY_RETRY_TOKENS, true)
 }
 
 function messageText(message) {
@@ -586,6 +622,8 @@ export function apply(ctx, rawConfig) {
         summaryAttempts: 0,
         /** The folder was adopted from a previous run, not created by this one. */
         adopted: false,
+        /** The adopted folder still carries the un-named `date-idTail` placeholder. */
+        placeholder: false,
         /** A missing llm service or route has already been reported once. */
         summaryBlocked: false,
       }
@@ -671,28 +709,44 @@ export function apply(ctx, rawConfig) {
     return `${base}-${Date.now()}`
   }
 
-  async function writeMarker(directory, session) {
+  async function writeMarker(directory, session, summary) {
     const file = join(directory, MARKER)
     if ((await exists(file)) !== undefined) return
     const marker = {
       version: MARKER_VERSION,
       sessionId: session?.id ?? '',
       createdAt: new Date().toISOString(),
+      ...(typeof summary === 'string' && summary ? { summary } : {}),
     }
     await writeFile(file, JSON.stringify(marker), 'utf8')
+  }
+
+  /** Remember the name a folder received, so a restart never asks again. */
+  async function rememberName(directory, session, summary) {
+    if (!summary) return
+    try {
+      const file = join(directory, MARKER)
+      const marker = JSON.parse(await readFile(file, 'utf8'))
+      if (marker?.sessionId !== session?.id) return
+      marker.summary = summary
+      marker.version = MARKER_VERSION
+      await writeFile(file, JSON.stringify(marker), 'utf8')
+    } catch {}
   }
 
   /**
    * Recover the folder this session was given before a restart or reload.
    * The marker is the proof; a folder without it belongs to the user.
+   *
+   * @returns the marker when it belongs to this session, else undefined.
    */
   async function adoptExisting(directory, session) {
     const file = join(directory, MARKER)
     try {
       const marker = JSON.parse(await readFile(file, 'utf8'))
-      return marker?.sessionId === session?.id
+      return marker?.sessionId === session?.id ? marker : undefined
     } catch {
-      return false
+      return undefined
     }
   }
 
@@ -759,6 +813,30 @@ export function apply(ctx, rawConfig) {
     return { segments, leaf: segments[segments.length - 1] ?? '' }
   }
 
+  /**
+   * The name a folder gets when nothing is known yet: `date-sessionIdTail`.
+   *
+   * This is the "not named yet" placeholder. A folder still carrying it has
+   * never been summarized or titled, whatever its marker or its age says — so
+   * adopting it after a restart must not mean "it already has a name".
+   */
+  function placeholderLeaf(session) {
+    const now = new Date(session?.header?.createdAt ?? Date.now())
+    const segments = planSegments(read('folderName', '{date}-{title}'), now, session, {
+      title: '',
+      titleChars: 0,
+      summaryChars: 0,
+    })
+    return segments[segments.length - 1] ?? ''
+  }
+
+  /** Whether a folder name is still the un-named placeholder (or a `-2` copy). */
+  function isPlaceholder(leaf, session) {
+    if (!leaf) return false
+    const placeholder = placeholderLeaf(session)
+    return Boolean(placeholder) && (leaf === placeholder || leaf.startsWith(`${placeholder}-`))
+  }
+
   /** Route for the summary request: explicit pair, else the process default. */
   function summaryRoute() {
     const provider = String(read('summaryProvider', '') ?? '').trim()
@@ -785,9 +863,10 @@ export function apply(ctx, rawConfig) {
    */
   function requestSummary(agent, session, state, messages) {
     if (String(read('summaryMode', 'ai')) !== 'ai') return
-    // An adopted folder was already named by the session that created it; a new
-    // call would spend tokens to rename it to something almost identical.
-    if (state.adopted) return
+    // An adopted folder that already carries a real name needs no second
+    // summary. An adopted folder still wearing the `date-idTail` placeholder
+    // does: it was created seconds before the restart and never got named.
+    if (state.adopted && !state.placeholder) return
     if (state.summaryPending || state.summarySettled) return
     if (state.summaryAttempts >= MAX_SUMMARY_REQUESTS) return
 
@@ -845,7 +924,7 @@ export function apply(ctx, rawConfig) {
         })
         const name = fitName(raw, budget)
         trace('summary:answer', { session: session?.id, raw: String(raw ?? '').slice(0, 200), name })
-        if (name && name !== '未命名') {
+        if (name && !NON_NAMES.has(name.toLowerCase())) {
           state.summary = name
           state.summarySettled = true
           // The name landed out of band. Nudge the queue only when the agent is
@@ -880,10 +959,19 @@ export function apply(ctx, rawConfig) {
     if (!state.owned || state.dir === undefined) return
     if ((await exists(state.dir)) === undefined) return
 
-    // A folder adopted after a restart already carries the name this session
-    // chose. Without a fresh condensed name there is nothing to improve it to,
-    // so leave it alone rather than regress it to a sliced title.
-    if (state.adopted && !state.summary && String(read('summaryMode', 'ai')) === 'ai') return
+    // A folder adopted after a restart usually already carries the name this
+    // session chose; without a fresh condensed name there is nothing to improve
+    // it to, so leave it alone rather than regress it to a sliced title. The
+    // exception is a folder still wearing the `date-idTail` placeholder: that
+    // one has never been named, so even a sliced title is an improvement.
+    if (
+      state.adopted &&
+      !state.placeholder &&
+      !state.summary &&
+      String(read('summaryMode', 'ai')) === 'ai'
+    ) {
+      return
+    }
 
     const now = new Date(session?.header?.createdAt ?? Date.now())
     const { segments, leaf } = nameFor(session, state, now, titleFor(session, messages))
@@ -918,6 +1006,10 @@ export function apply(ctx, rawConfig) {
 
     state.dir = target
     state.name = basename(target)
+    if (state.placeholder) state.placeholder = isPlaceholder(state.name, session)
+    // Remember the name so a later restart adopts it as "already named" instead
+    // of paying for the same summary again.
+    if (state.summary) await rememberName(target, session, state.summary)
     trace('rename', { session: session?.id, to: basename(target), summary: state.summary || '' })
   }
 
@@ -946,8 +1038,18 @@ export function apply(ctx, rawConfig) {
       state.settled = true
       state.dir = current
       state.name = basename(current)
-      state.owned = await adoptExisting(current, session)
+      const marker = await adoptExisting(current, session)
+      state.owned = marker !== undefined
       state.adopted = state.owned
+      state.placeholder = state.owned && isPlaceholder(state.name, session)
+      if (state.owned && typeof marker?.summary === 'string') state.summary = marker.summary
+      trace('adopt', {
+        session: session?.id,
+        name: state.name,
+        owned: state.owned,
+        placeholder: state.placeholder,
+        summary: state.summary || '',
+      })
       requestSummary(agent, session, state, messages)
       await syncName(agent, session, state, messages)
       return
@@ -964,6 +1066,7 @@ export function apply(ctx, rawConfig) {
       state.owned = true
       state.adopted = true
       state.name = basename(state.dir)
+      state.placeholder = isPlaceholder(state.name, session)
       state.settled = true
       requestSummary(agent, session, state, messages)
       await syncName(agent, session, state, messages)
@@ -980,7 +1083,11 @@ export function apply(ctx, rawConfig) {
         state.owned = true
         state.adopted = true
         state.name = basename(located)
+        state.placeholder = isPlaceholder(state.name, session)
+        const marker = await adoptExisting(located, session)
+        if (typeof marker?.summary === 'string') state.summary = marker.summary
         await workingDirectory.set(agent, located)
+        requestSummary(agent, session, state, messages)
         await syncName(agent, session, state, messages)
       }
       state.settled = true
